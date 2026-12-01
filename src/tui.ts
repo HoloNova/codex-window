@@ -9,7 +9,7 @@ import type { Credentials } from './auth.js';
 import { Accounts } from './accounts.js';
 import type { AccountInfo } from './accounts.js';
 import type { Settings, State, Store } from './state.js';
-import { now, validateSettings } from './state.js';
+import { nextResetCheck, now, validateSettings } from './state.js';
 import * as actions from './actions.js';
 import { ensureWorker, errorMessage, schedulingKey } from './worker.js';
 import { clean, paint as color, quota, Terminal, widthOf, wrap } from './terminal.js';
@@ -208,7 +208,7 @@ export async function runTui(root: Store, initialId = 'default'): Promise<void> 
     // Show only the worker's published plan, never infer a guaranteed send from
     // quota reset times. A paused/pending account still has read-only checks.
     const readOnly = !state.enabled || !!state.hold || !s.model;
-    const poll = status.nextPoll ?? Infinity, opening = readOnly ? Infinity : status.nextRefresh ?? Infinity;
+    const poll = status.nextPoll ?? Infinity, opening = readOnly ? Infinity : nextResetCheck(status) ?? Infinity;
     const task = state.hold?.task;
     const confirming = state.enabled && task?.generation === state.generation && task.configKey === schedulingKey(state) ? task.confirmAt ?? Infinity : Infinity;
     const when = (at: number): string => at <= now() ? tr('等待执行') : time(at);

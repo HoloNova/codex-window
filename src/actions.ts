@@ -1,5 +1,5 @@
 import { join } from 'node:path';
-import { event, lock, now, pause, validateSettings } from './state.js';
+import { event, lock, now, pause, setResetChecks, validateSettings } from './state.js';
 import type { Settings, State, Store } from './state.js';
 import type { Auth } from './auth.js';
 import type { Api, Model } from './api.js';
@@ -32,7 +32,7 @@ export async function resume(store: Store, auth: Auth, signal?: AbortSignal, gen
       if (s.generation !== generation || s.configKey !== configKey) throw new Error('等待期间控制状态已改变，请重新操作启用');
       if (!s.settings.model) throw new Error('请先选择模型');
       s.enabled = true; s.stop = false; s.generation++; s.hold = null; s.checked = s.check;
-      s.status.nextPoll = now(); s.status.nextRefresh = null; s.status.stale = true;
+      s.status.nextPoll = now(); setResetChecks(s.status); s.status.stale = true;
       event(s, '已启用，开始查询额度');
     });
   } finally { release(); }
@@ -46,7 +46,7 @@ export async function stop(store: Store): Promise<void> {
     // Broken/manual configuration must never prevent a Stop or be overwritten
     // with guessed defaults. The persisted stop remains until explicit review
     // or a disabled configuration permits a safe read-only restart.
-    await store.updateRuntime(s => { s.stop = true; s.generation++; s.status.nextRefresh = null; event(s, '后台保持停止；请修正 config.json 并设 enabled=false，或手动复核启用'); });
+    await store.updateRuntime(s => { s.stop = true; s.generation++; setResetChecks(s.status); event(s, '后台保持停止；请修正 config.json 并设 enabled=false，或手动复核启用'); });
   }
 }
 export async function login(store: Store, auth: Auth, browser: boolean, announce: (message: string, userCode?: string) => void, signal?: AbortSignal): Promise<void> {

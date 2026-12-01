@@ -167,7 +167,7 @@ export const messages: Record<string, string> = {
   '后台正在停止，额度查询已取消': 'Usage check cancelled during backend shutdown',
   '开窗条件已改变，本次未发送': 'Opening conditions changed; no request sent',
   '操作失败：{0}': 'Operation failed: {0}',
-  '开窗次数无效': 'Invalid opening attempt count',
+  '开窗次数无效': 'Invalid opening attempt count', '开窗目标无效': 'Invalid opening window targets',
   '尚未开窗，补发一次': 'Window not open; retrying once',
   '开窗指令已完成，30 秒后确认': 'Opening command completed; checking in 30 seconds',
   '{0}；30 秒后确认': '{0}; checking in 30 seconds',

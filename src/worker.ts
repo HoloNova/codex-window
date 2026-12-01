@@ -5,9 +5,9 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { applicationCommand } from './runtime.js';
 import { ApplicationSession, applicationControl, hasRegisteredWorker, prepareApplication } from './application.js';
 import { translate } from './i18n.js';
-import { event, lock, now, tryLock } from './state.js';
-import type { OpeningHold, State, Store, Usage } from './state.js';
-import { active, allows, decide, nextPoll } from './schedule.js';
+import { event, lock, nextResetCheck, now, resetChecks, setResetChecks, tryLock, windowNames } from './state.js';
+import type { OpeningHold, ResetChecks, State, Store, Usage, WindowName } from './state.js';
+import { active, decide, nextPoll, resetCheck } from './schedule.js';
 import { Auth } from './auth.js';
 import { Api } from './api.js';
 import { stop } from './actions.js';
@@ -23,6 +23,17 @@ export function schedulingKey(state: State): string {
 export const errorMessage = (error: unknown): string => translate(error instanceof Error ? error.message : '操作失败');
 const sameHold = (a: OpeningHold | null, b: OpeningHold | null): boolean => JSON.stringify(a) === JSON.stringify(b);
 const confirmationAt = (s: State): number => s.hold?.task?.confirmAt ?? Infinity;
+const openingAt = (s: State): number => s.hold || !s.settings.model ? Infinity : nextResetCheck(s.status) ?? Infinity;
+function reconcileChecks(before: State, usage: Usage, at: number, queryStarted: number, readOnly: boolean): ResetChecks {
+  const checks = resetChecks(before.status);
+  for (const name of windowNames) {
+    const previous = checks[name];
+    const superseded = previous !== null && usage[name].resetAt > previous + 10 && active(usage, at, name);
+    const retain = !superseded && previous !== null && (readOnly || !!before.hold || queryStarted < previous);
+    checks[name] = (readOnly ? null : resetCheck(before.settings, usage, at, name)) ?? (retain ? previous : null);
+  }
+  return checks;
+}
 export class Worker {
   private stopping = false;
   private readAbort = new AbortController();
@@ -30,30 +41,44 @@ export class Worker {
   constructor(readonly store: Store, readonly api = new Api(new Auth(store)), readonly allowed: () => boolean = () => true, readonly controlHome = store.home) {}
   shutdown(): void { this.stopping = true; this.readAbort.abort(); this.wakeup?.notify(); }
   private mayRead(): boolean { return !this.stopping && this.allowed() && !this.store.read().stop; }
-  private async send(before: State, usage: Usage, retry = false): Promise<void> {
+  private async send(before: State, usage: Usage, targets: WindowName[], retryTargets?: WindowName[]): Promise<void> {
+    const retry = retryTargets !== undefined;
+    const eligible = (state: State): boolean => {
+      const decision = decide(state.settings, usage, now(), targets);
+      return decision.kind === 'send' && decision.targets.length === targets.length;
+    };
     const credential = this.api.auth.load();
     if (!credential || credential.needsLogin || credential.expiresAt <= now()) throw new Error('凭证已失效，请重新查询');
     let reserved: OpeningHold | null = null;
     await this.store.update(s => {
       if (this.stopping || !this.allowed() || !s.enabled || s.stop || !sameHold(s.hold, before.hold) ||
-          s.generation !== before.generation || s.configKey !== before.configKey ||
-          !allows(s.settings, now()) || decide(s.settings, usage, now()).kind !== 'send') return;
+          s.generation !== before.generation || s.configKey !== before.configKey) return;
       if (retry && (s.hold?.task?.attempts !== 1 || s.hold.task.confirmAt === null ||
           s.hold.task.confirmAt > now() || s.hold.task.generation !== s.generation || s.hold.task.configKey !== schedulingKey(s))) return;
       if (!retry && s.hold) return;
+      if (!eligible(s)) {
+        // A crossed time limit cancels the retry, not observations already made
+        // for this unchanged task. Do not leave an overdue retry behind.
+        if (retry && s.hold?.task) {
+          s.hold.task.targets = retryTargets;
+          s.hold.task.confirmAt = null;
+        }
+        return;
+      }
       // Reserve the entire send slot before POST. A crash cannot reset the
       // budget or reuse an overdue confirmation deadline during an in-flight send.
       s.hold = { at: before.hold?.at ?? now(), model: s.settings.model, task: {
-        attempts: retry ? 2 : 1, confirmAt: null, generation: s.generation, configKey: schedulingKey(s),
+        attempts: retry ? 2 : 1, confirmAt: null, targets: retryTargets ?? targets,
+        generation: s.generation, configKey: schedulingKey(s),
       } };
       reserved = s.hold;
-      s.status.nextRefresh = null; s.status.busy = '执行开窗指令';
+      s.status.busy = '执行开窗指令';
       event(s, retry ? '尚未开窗，补发一次' : '执行开窗指令');
     });
     const gate = this.store.read();
     if (!reserved || this.stopping || !this.allowed() || !gate.enabled || gate.stop ||
         !sameHold(gate.hold, reserved) || gate.generation !== before.generation ||
-        gate.configKey !== before.configKey || !allows(gate.settings, now())) {
+        gate.configKey !== before.configKey || !eligible(gate)) {
       await this.store.updateRuntime(s => { event(s, '条件已变化，本次不开窗'); }); return;
     }
     let failure = '';
@@ -74,19 +99,25 @@ export class Worker {
     const before = this.store.read();
     if (before.stop) return;
     this.readAbort = new AbortController();
-    const settings = before.settings;
-    const planned = !checkOnly && before.enabled && !before.hold && before.status.nextRefresh !== null && before.status.nextRefresh <= now();
+    const settings = before.settings, cycleStarted = now(), previous = resetChecks(before.status);
+    let release: (() => void) | null = null, queryStarted = 0, queried = false;
+    const planned = (): boolean => !checkOnly && before.enabled && openingAt(before) <= (queryStarted || cycleStarted);
     const recordControlChange = (s: State): void => {
-      const previous = before.status.nextRefresh;
-      const retain = !planned && before.enabled && !before.hold && !!settings.model && previous !== null &&
-        !this.stopping && this.allowed() && s.enabled && !s.stop && !s.hold &&
+      const checks = resetChecks(s.status);
+      const sameControls = before.enabled && !!settings.model && !this.stopping && this.allowed() && s.enabled && !s.stop &&
         s.generation === before.generation && schedulingKey(s) === schedulingKey(before);
-      if (!retain && s.status.nextRefresh === previous) s.status.nextRefresh = null;
+      let retained = false;
+      for (const name of windowNames) {
+        const deadline = previous[name];
+        if (deadline === null || checks[name] !== deadline) continue;
+        if (sameControls && (checkOnly || before.hold || deadline > (queryStarted || cycleStarted))) retained = true;
+        else checks[name] = null;
+      }
+      setResetChecks(s.status, checks);
       if (s.hold?.task && (s.hold.task.generation !== s.generation || s.hold.task.configKey !== schedulingKey(s))) s.hold.task.confirmAt = null;
-      event(s, retain ? '配置已变动，保留开窗计划' : '状态已变更，本次不开窗');
+      event(s, retained ? '配置已变动，保留开窗计划' : '状态已变更，本次不开窗');
     };
     await this.store.update(s => { s.status.stale = true; s.status.busy = '查询额度'; });
-    let release: (() => void) | null = null, queryStarted = 0, queried = false;
     try {
       release = await lock(join(this.store.home, 'account.lock'), 120_000, this.readAbort.signal);
       queryStarted = now();
@@ -103,88 +134,113 @@ export class Worker {
         // This clock belongs to the query, not to a later send or confirmation.
         await this.store.updateRuntime(s => { s.status.nextPoll = due; });
       }
-      const decision = decide(settings, usage, now());
-      await this.store.update(s => { s.status.usage = usage; s.status.stale = false; });
+      await this.store.update(s => {
+        s.status.usage = usage; s.status.stale = false;
+        // A confirmation also samples the other window. Its reset can enter
+        // the poll horizon here for the first time, before the next regular read.
+        if (!checkOnly && s.enabled && !s.stop && s.settings.model && s.hold && sameHold(s.hold, before.hold) &&
+            s.generation === before.generation && s.configKey === before.configKey) {
+          setResetChecks(s.status, reconcileChecks(s, usage, now(), queryStarted, false));
+        }
+      });
       const current = this.store.read();
       if (current.generation !== before.generation || current.configKey !== before.configKey) {
         await this.store.update(recordControlChange); return;
       }
-      const hold = current.hold;
+      const hold = current.hold, targets: readonly WindowName[] = hold?.task?.targets ?? ['primary'];
       const eligible = hold && sameHold(hold, before.hold) && queryStarted >= hold.at &&
         (hold.task?.confirmAt == null || queryStarted >= hold.task.confirmAt);
-      if (eligible && active(usage, now())) {
+      const observedAt = now();
+      const pending = targets.filter(name => !eligible || !active(usage, observedAt, name));
+      let openingSnapshot = before;
+      if (pending.length === 0) {
         await this.store.update(s => {
-          if (sameHold(s.hold, hold)) { s.hold = null; s.status.nextRefresh = null; event(s, '已确认开窗'); }
-        }); return;
+          if (!sameHold(s.hold, hold) || s.generation !== before.generation || s.configKey !== before.configKey) return;
+          s.hold = null;
+          // Confirming one window doesn't discard the other window's reset check.
+          setResetChecks(s.status, reconcileChecks(s, usage, now(), queryStarted, true));
+          event(s, '已确认开窗');
+        });
+        // If another reset check was already due when this query began, use
+        // this sample for it too; C must leave it for the automatic worker.
+        openingSnapshot = this.store.read();
+        if (checkOnly || openingSnapshot.hold || openingAt(openingSnapshot) > queryStarted ||
+            openingSnapshot.generation !== before.generation || openingSnapshot.configKey !== before.configKey) return;
       }
+      const savePartialConfirmation = (s: State): void => {
+        // Once observed active, a target no longer needs confirmation even if
+        // that window expires while another target is still unconfirmed.
+        if (pending.length < targets.length && s.hold?.task && sameHold(s.hold, hold)) s.hold.task.targets = pending;
+      };
       if (checkOnly) {
         await this.store.update(s => {
-          // Manual reads never create a send or consume an independent timer,
-          // even if that timer becomes due during the read. Only a validated
-          // superseding active window invalidates the old reset plan.
-          const previous = before.status.nextRefresh;
-          const retain = previous !== null && s.enabled && !s.stop && !s.hold &&
-            (!active(usage, now()) || usage.primary.resetAt <= previous + 10) &&
-            s.generation === before.generation && schedulingKey(s) === schedulingKey(before);
-          s.status.nextRefresh = retain ? previous : null;
-          event(s, retain ? '只读查询完成，保留开窗计划' : previous !== null ? '只读查询完成，开窗计划已取消' : '只读查询完成');
+          // C never creates or consumes a timer. Only evidence of a newer
+          // active window invalidates that window's existing check.
+          if (s.generation !== before.generation || s.configKey !== before.configKey) return recordControlChange(s);
+          savePartialConfirmation(s);
+          const hadPlan = nextResetCheck(s.status) !== null;
+          setResetChecks(s.status, s.enabled && !s.stop ? reconcileChecks(s, usage, now(), queryStarted, true) : {});
+          event(s, nextResetCheck(s.status) !== null ? '只读查询完成，保留开窗计划' : hadPlan ? '只读查询完成，开窗计划已取消' : '只读查询完成');
         }); return;
       }
       if (!current.enabled || current.stop || this.stopping || !this.allowed()) {
         await this.store.update(s => { event(s, '查询完成，自动开窗已暂停'); }); return;
       }
-      if (hold) {
+      if (hold && pending.length) {
         const task = hold.task;
-        if (eligible && task?.confirmAt !== null && task?.confirmAt !== undefined && queryStarted >= task.confirmAt) {
+        if (eligible && task?.confirmAt != null && queryStarted >= task.confirmAt) {
+          const decision = decide(settings, usage, now(), pending);
           if (task.attempts === 1 && task.generation === current.generation && task.configKey === schedulingKey(current) &&
               hold.model === settings.model && decision.kind === 'send') {
-            await this.send(before, usage, true); return;
+            await this.send(before, usage, decision.targets, pending); return;
           }
           await this.store.update(s => {
             if (sameHold(s.hold, hold)) {
+              savePartialConfirmation(s);
               s.hold!.task!.confirmAt = null;
               event(s, decision.kind === 'wait' ? `开窗未确认，已停止补发：${decision.reason}` : '开窗未确认，已停止补发');
             }
           });
-        } else await this.store.update(s => { event(s, task?.confirmAt != null ? '查询完成，等待开窗确认' : '查询完成，开窗结果仍待确认'); });
+        } else await this.store.update(s => {
+          savePartialConfirmation(s);
+          event(s, task?.confirmAt != null ? '查询完成，等待开窗确认' : '查询完成，开窗结果仍待确认');
+        });
         return;
       }
       if (!settings.model) { await this.store.update(s => { event(s, '请先选择模型'); }); return; }
-      const previous = before.status.nextRefresh;
-      if (previous !== null && queryStarted < previous && decision.kind !== 'schedule' &&
-          (!active(usage, now()) || usage.primary.resetAt <= previous + 10)) {
-        // A regular read cannot bypass the reset+30 grace period, nor turn a
-        // pre-deadline observation into the fresh check required at that time.
-        await this.store.update(s => {
-          if (s.enabled && !s.stop && !s.hold && s.generation === before.generation && s.configKey === before.configKey) {
-            s.status.nextRefresh = previous; event(s, '查询完成，保留开窗计划');
-          } else recordControlChange(s);
-        }); return;
-      }
-      if (decision.kind === 'schedule') {
-        await this.store.update(s => {
-          if (s.enabled && !s.stop && !s.hold && s.generation === before.generation && s.configKey === before.configKey) {
-            s.status.nextRefresh = decision.at;
-            if (before.status.nextRefresh === decision.at) event(s, '自动查询完成，窗口进行中');
-            else {
-              const at = new Intl.DateTimeFormat('en-GB', { timeZone: settings.timezone, dateStyle: 'short', timeStyle: 'medium', hourCycle: 'h23' }).format(decision.at * 1000);
-              event(s, `计划开窗：${at} (${settings.timezone})`);
-            }
-          } else recordControlChange(s);
-        }); return;
-      }
-      await this.store.update(s => { s.status.nextRefresh = null; });
-      if (decision.kind === 'wait') {
-        await this.store.update(s => { event(s, `${planned ? '重置后查询' : before.status.nextRefresh !== null ? '开窗计划已取消' : '自动查询完成'}：${decision.reason}`); }); return;
-      }
-      await this.send(before, usage);
+      const at = now(), checks = reconcileChecks(openingSnapshot, usage, at, queryStarted, false);
+      // A read begun before a window's reset+30 deadline cannot authorize that
+      // window, even if it completes late. The other window remains independent.
+      const decision = decide(settings, usage, at, windowNames.filter(name => checks[name] === null));
+      let send = false;
+      await this.store.update(s => {
+        if (!s.enabled || s.stop || s.hold || s.generation !== before.generation || s.configKey !== before.configKey) return recordControlChange(s);
+        setResetChecks(s.status, checks);
+        if (decision.kind === 'send') { send = true; return; }
+        const added = Math.min(...windowNames.map(name => checks[name] !== previous[name] ? checks[name] ?? Infinity : Infinity));
+        if (Number.isFinite(added)) {
+          const time = new Intl.DateTimeFormat('en-GB', { timeZone: settings.timezone, dateStyle: 'short', timeStyle: 'medium', hourCycle: 'h23' }).format(added * 1000);
+          event(s, `计划开窗：${time} (${settings.timezone})`);
+        } else if (nextResetCheck(s.status) !== null) {
+          event(s, windowNames.some(name => checks[name] !== null && resetCheck(settings, usage, at, name) === null) ?
+            '查询完成，保留开窗计划' : '自动查询完成，窗口进行中');
+        } else if (decision.kind === 'wait') {
+          event(s, `${planned() ? '重置后查询' : nextResetCheck(before.status) !== null ? '开窗计划已取消' : '自动查询完成'}：${decision.reason}`);
+        }
+      });
+      if (send && decision.kind === 'send') await this.send(openingSnapshot, usage, decision.targets);
     } catch (e) {
       const cancelled = this.stopping && this.readAbort.signal.aborted;
       await this.store.updateRuntime(s => {
         s.status.stale = true;
-        if (!checkOnly && s.generation === before.generation && s.status.nextRefresh !== null &&
-            s.status.nextRefresh === before.status.nextRefresh &&
-            (queryStarted >= s.status.nextRefresh || (queryStarted === 0 && planned))) s.status.nextRefresh = null;
+        if (!checkOnly && !before.hold && s.generation === before.generation) {
+          const checks = resetChecks(s.status);
+          for (const name of windowNames) {
+            const deadline = checks[name];
+            if (deadline !== null && deadline === previous[name] && deadline <= (queryStarted || cycleStarted)) checks[name] = null;
+          }
+          setResetChecks(s.status, checks);
+        }
         if (!checkOnly && sameHold(s.hold, before.hold) && s.hold?.task?.confirmAt != null && queryStarted >= s.hold.task.confirmAt) s.hold.task.confirmAt = null;
         const message = errorMessage(e);
         const marked = /失败|错误|超时|无效|失效|拒绝|不支持|取消|fail|error|timeout|invalid|expired|denied|unsupported/i.test(message);
@@ -224,45 +280,48 @@ export class Worker {
           if (this.store.read().enabled) throw new Error('上次停止未能暂停配置；请先将 config.json 的 enabled 设为 false，或手动复核启用');
           s.stop = false;
         }
-        s.status.heartbeat = now(); s.status.nextRefresh = null; s.status.nextPoll = now();
+        // Startup queries immediately but must honor a persisted reset grace period.
+        s.status.heartbeat = now(); s.status.nextPoll = now();
         s.status.busy = ''; s.status.stale = true; event(s, '后台已启动');
       });
-      let published = now(), settingsKey = '', lastError = '';
+      let published = now(), settingsKey: string | null = null, lastError = '';
       while (!this.stopping) {
         try {
           if (this.store.readRuntime().stop || !this.allowed()) break;
           const s = this.store.read(); lastError = '';
           const key = schedulingKey(s);
-          if (key !== settingsKey) {
+          if (settingsKey !== null && key !== settingsKey) {
             settingsKey = key;
-            await this.store.updateRuntime(current => { current.status.nextPoll = now(); current.status.nextRefresh = null; });
+            await this.store.updateRuntime(current => { current.status.nextPoll = now(); setResetChecks(current.status); });
             continue;
           }
+          settingsKey = key;
           const task = s.hold?.task;
           if (task?.confirmAt != null && (!s.enabled || task.generation !== s.generation || task.configKey !== schedulingKey(s) || s.hold!.model !== s.settings.model)) {
             await this.store.updateRuntime(current => { if (sameHold(current.hold, s.hold)) current.hold!.task!.confirmAt = null; });
             continue;
           }
           const checkOnly = s.check !== s.checked;
-          if (checkOnly || (s.status.nextPoll ?? 0) <= now() || (s.enabled && ((s.status.nextRefresh !== null && s.status.nextRefresh <= now()) || confirmationAt(s) <= now()))) {
+          const opening = s.enabled ? openingAt(s) : Infinity, confirmation = s.enabled ? confirmationAt(s) : Infinity;
+          if (checkOnly || Math.min(s.status.nextPoll ?? 0, opening, confirmation) <= now()) {
             await this.cycle(checkOnly); continue;
           }
           if (now() - published >= 30) { await this.store.updateRuntime(current => { current.status.heartbeat = now(); }); published = now(); }
-          const due = Math.min(s.status.nextPoll ?? now() + 30, s.enabled ? s.status.nextRefresh ?? Infinity : Infinity, s.enabled ? confirmationAt(s) : Infinity, published + 30);
+          const due = Math.min(s.status.nextPoll ?? now() + 30, opening, confirmation, published + 30);
           await wakeup.wait(Math.max(1, due * 1000 - Date.now()));
         } catch (e) {
           settingsKey = ''; // A repaired configuration gets a fresh check, even if its values are unchanged.
           const message = errorMessage(e);
           if (message !== lastError) {
             lastError = message;
-            await this.store.updateRuntime(s => { s.status.stale = true; s.status.busy = ''; s.status.nextRefresh = null; event(s, message); });
+            await this.store.updateRuntime(s => { s.status.stale = true; s.status.busy = ''; setResetChecks(s.status); event(s, message); });
           }
           await wakeup.wait(30_000);
         }
       }
     } finally {
       wakeup.close(); this.wakeup = undefined; process.off('SIGTERM', requestStop); process.off('SIGINT', requestStop);
-      try { await this.store.updateRuntime(s => { s.status.busy = ''; s.status.nextRefresh = null; s.status.heartbeat = 0; s.status.stale = true; event(s, '后台已停止'); }); }
+      try { await this.store.updateRuntime(s => { s.status.busy = ''; s.status.heartbeat = 0; s.status.stale = true; event(s, '后台已停止'); }); }
       finally { release(); }
     }
   }

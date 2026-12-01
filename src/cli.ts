@@ -4,7 +4,7 @@ import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { existsSync } from 'node:fs';
-import { now, Store } from './state.js';
+import { nextResetCheck, now, Store } from './state.js';
 import { Auth } from './auth.js';
 import { Api } from './api.js';
 import { Accounts } from './accounts.js';
@@ -66,7 +66,8 @@ async function main(): Promise<void> {
       case 'accounts': console.log(JSON.stringify(accounts.list(), null, 2)); break;
       case 'status': {
         const { configKey: _configKey, ...state } = store.read(), running = store.running();
-        if (!running || !state.enabled || state.stop) state.status.nextRefresh = null;
+        state.status.nextRefresh = running && state.enabled && !state.stop && !state.hold && state.settings.model ? nextResetCheck(state.status) : null;
+        delete state.status.nextWeeklyRefresh;
         if (!running || !state.status.usage || now() - state.status.usage.fetchedAt > state.settings.pollMinutes * 60 + 120) state.status.stale = true;
         console.log(JSON.stringify({ account: id, syncSettings: accounts.read().syncSettings, poolRunning: accounts.poolRunning(), running, ...state }, null, 2)); break;
       }

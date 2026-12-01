@@ -27,9 +27,14 @@ export interface Usage {
   primary: WindowUsage;
   weekly: WindowUsage;
 }
+export const windowNames = ['primary', 'weekly'] as const;
+export type WindowName = typeof windowNames[number];
+export type ResetChecks = Record<WindowName, number | null>;
 export interface OpeningTask {
   attempts: 1 | 2;
   confirmAt: number | null;
+  // Targets that still need confirmation. Older tasks only targeted five hours.
+  targets?: WindowName[];
   generation: number;
   // Task intent uses business configuration, not file metadata; every POST
   // still requires a fresh, unchanged metadata-sensitive State.configKey.
@@ -51,6 +56,7 @@ export interface State {
     heartbeat: number;
     nextPoll: number | null;
     nextRefresh: number | null;
+    nextWeeklyRefresh?: number;
     usage: Usage | null;
     stale: boolean;
     busy: string;
@@ -59,6 +65,17 @@ export interface State {
   };
 }
 export type RuntimeState = Omit<State, 'settings' | 'enabled' | 'configKey' | 'version'> & { version: 2 };
+type Status = State['status'];
+export const resetChecks = (status: Status): ResetChecks => ({ primary: status.nextRefresh, weekly: status.nextWeeklyRefresh ?? null });
+export function setResetChecks(status: Status, { primary, weekly }: Partial<ResetChecks> = {}): void {
+  status.nextRefresh = primary ?? null;
+  if (weekly == null) delete status.nextWeeklyRefresh;
+  else status.nextWeeklyRefresh = weekly;
+}
+export function nextResetCheck(status: Status): number | null {
+  const { primary, weekly } = resetChecks(status);
+  return primary === null ? weekly : weekly === null ? primary : Math.min(primary, weekly);
+}
 export interface Configuration extends Settings { app: 'codex-window-config'; version: 1; enabled: boolean }
 export const now = (): number => Math.floor(Date.now() / 1000);
 export const defaults: Settings = { model: '', timezone: deviceTimezone, start: '04:30', end: '19:30', pollMinutes: 30 };
@@ -113,12 +130,17 @@ function validateRuntime(value: unknown): RuntimeState {
       const task = object(h.task);
       if (task.attempts !== 1 && task.attempts !== 2) throw new Error('开窗次数无效');
       if (task.confirmAt !== null) integer(task.confirmAt, 1);
+      if (task.targets !== undefined && (!Array.isArray(task.targets) || !task.targets.length ||
+          task.targets.some(name => name !== 'primary' && name !== 'weekly') || new Set(task.targets).size !== task.targets.length)) {
+        throw new Error('开窗目标无效');
+      }
       integer(task.generation); text(task.configKey);
     }
   }
   const status = object(s.status);
   integer(status.heartbeat);
   for (const key of ['nextPoll', 'nextRefresh']) if (status[key] !== null) integer(status[key], 1);
+  if (status.nextWeeklyRefresh !== undefined) integer(status.nextWeeklyRefresh, 1);
   if (status.usage !== null) validateUsage(status.usage);
   if (typeof status.stale !== 'boolean' || typeof status.busy !== 'string' || typeof status.reason !== 'string' || !Array.isArray(status.events)) throw new Error('观察状态无效');
   if (status.events.length > 10) throw new Error('事件数量无效');
@@ -149,7 +171,7 @@ export function event(state: Pick<RuntimeState, 'status'>, message: string): voi
 export function pause(state: State): void {
   state.enabled = false;
   state.generation++;
-  state.status.nextRefresh = null;
+  setResetChecks(state.status);
   if (state.hold?.task) state.hold.task.confirmAt = null;
 }
 export function atomicJson(path: string, value: unknown): void {
