@@ -8,7 +8,7 @@ import { Auth } from './auth.js';
 import type { Credentials } from './auth.js';
 import { Accounts } from './accounts.js';
 import type { AccountInfo } from './accounts.js';
-import type { Settings, State, Store } from './state.js';
+import type { ManualOpeningIntent, Settings, State, Store } from './state.js';
 import { nextResetCheck, now, validateSettings } from './state.js';
 import * as actions from './actions.js';
 import { ensureWorker, errorMessage, schedulingKey } from './worker.js';
@@ -30,8 +30,10 @@ type AccountScreen = { kind: 'accounts'; items: AccountInfo[]; selected: number 
 type SettingsScreen = { kind: 'settings'; draft: Settings; selected: number; syncSettings: boolean };
 type TimezoneScreen = { kind: 'timezones'; parent: SettingsScreen; query: string; selected: number };
 const matchingTimezones = (screen: TimezoneScreen): string[] => timezones.filter(zone => zone.toLowerCase().includes(screen.query.trim().toLowerCase()));
+type ManualScreen = { kind: 'manual'; intent: ManualOpeningIntent; email: string; model: string; selected: number };
 type Screen = { kind: 'home' } | AccountScreen | { kind: 'login'; selected: number; adding: boolean; parent?: AccountScreen } |
   { kind: 'models'; models: Model[]; selected: number } | SettingsScreen | TimezoneScreen | { kind: 'languages'; parent: SettingsScreen; selected: number } |
+  ManualScreen |
   { kind: 'edit'; parent: SettingsScreen; field: keyof Settings; value: string; cursor: number } |
   { kind: 'wait'; title: string; message: string; offset: number } |
   { kind: 'logs'; offset: number; follow: boolean };
@@ -195,7 +197,10 @@ export async function runTui(root: Store, initialId = 'default'): Promise<void> 
     if (!identity) { statusText = '待登录'; tone = 'warning'; }
     else if (identity.needsLogin) { statusText = '需要重新登录'; tone = 'warning'; }
     else if (state.hold) {
-      statusText = state.hold.task?.confirmAt != null ? state.hold.task.attempts === 1 ? '开窗待确认 · 最多补发一次' : '开窗待确认 · 补发已用尽' : '开窗待确认 · 不自动重试';
+      const task = state.hold.task;
+      statusText = task?.manual ? '手动开窗待确认 · 不自动重试'
+        : task?.confirmAt != null ? task.attempts === 1 ? '开窗待确认 · 最多补发一次' : '开窗待确认 · 补发已用尽'
+        : '开窗待确认 · 不自动重试';
       tone = 'warning';
     }
     else if (!running) statusText = '后台未运行';
@@ -209,8 +214,13 @@ export async function runTui(root: Store, initialId = 'default'): Promise<void> 
     // quota reset times. A paused/pending account still has read-only checks.
     const readOnly = !state.enabled || !!state.hold || !s.model;
     const poll = status.nextPoll ?? Infinity, opening = readOnly ? Infinity : nextResetCheck(status) ?? Infinity;
-    const task = state.hold?.task;
-    const confirming = state.enabled && task?.generation === state.generation && task.configKey === schedulingKey(state) ? task.confirmAt ?? Infinity : Infinity;
+    const hold = state.hold, task = hold?.task;
+    // A manual opening never retries automatically, so its confirmation stays
+    // visible while the account is paused. Scheduled openings keep their own
+    // enabled-only rule.
+    const sameTask = !!task && task.generation === state.generation && task.configKey === schedulingKey(state);
+    const manualTask = sameTask && !!hold?.task?.manual && hold.model === s.model && !stopping;
+    const confirming = sameTask && (state.enabled || manualTask) ? hold?.task?.confirmAt ?? Infinity : Infinity;
     const when = (at: number): string => at <= now() ? tr('等待执行') : time(at);
     const openingText = (): string => `${when(opening)} · ${tr('计划开窗（条件满足时执行）')}`;
     const confirmationText = (): string => `${when(confirming)} · ${tr('确认开窗结果')}`;
@@ -242,6 +252,7 @@ export async function runTui(root: Store, initialId = 'default'): Promise<void> 
   const shortcuts = (width: number, compact: boolean): string[] => {
     const items: [string, string, string][] = [
       ['L', '登录账号', '登录'], ['M', '选择模型', '模型'], ['S', '修改设置', '设置'], ['C', '只读查询', '查询'],
+      ['O', '手动开窗', '开窗'],
       state?.enabled ? ['I / F2', '暂停当前账号', '暂停'] : ['R', '启用当前账号', '启用'],
       ['X', '停止整个后台', '停止全部'], ['Ctrl+C', '连按两次退出', '退出'],
     ];
@@ -384,6 +395,18 @@ export async function runTui(root: Store, initialId = 'default'): Promise<void> 
         add(paint('语言仅影响显示，不暂停账号，也不参与设置同步。', 'muted'));
         option('English', 0, screen.selected); option('简体中文', 1, screen.selected);
         break;
+      case 'manual': {
+        const request = screen; title = '手动开窗'; focus = String(request.selected);
+        add(paint('账号', 'muted') + '  ' + color(request.email || tr('已登录'), 'normal', true));
+        add(paint('模型', 'muted') + '  ' + color(request.model));
+        add('');
+        add(paint('仅在确认有未开的窗口且额度允许时发送一次，会消耗少量额度。', 'warning'));
+        add('');
+        // Selection alone never sends; Enter on the second option is the gate.
+        option(tr('取消'), 0, request.selected);
+        option(tr('确认开窗'), 1, request.selected, 'good');
+        break;
+      }
       case 'edit': {
         const current = screen, field = fields.find(f => f.key === current.field)!;
         title = field.label; focus = `${current.cursor}:${current.value}`;
@@ -583,7 +606,7 @@ export async function runTui(root: Store, initialId = 'default'): Promise<void> 
   const pause = (): void => {
     accounts.requireManaged();
     const target = store, id = accountId;
-    if (job?.mayEnable) { const previous = job.back; job.controller.abort(); job = null; screen = previous; }
+    if (job && (job.mayEnable || job.back.kind === 'manual')) { const previous = job.back; job.controller.abort(); job = null; screen = previous; }
     const task = actions.interrupt(target).then(() => {
       if (!closed && accountId === id) report('账号已暂停。', 'accent', false);
     }).catch(e => { if (!closed && accountId === id) report(errorMessage(e), 'bad'); }).finally(() => { if (!closed) { refresh(true); requestRender(); } });
@@ -637,13 +660,13 @@ export async function runTui(root: Store, initialId = 'default'): Promise<void> 
   const onScroll = (delta: number): void => {
     if (closed || pasting || exiting) return;
     resetExit();
-    if (['models', 'accounts', 'settings', 'login', 'timezones', 'languages'].includes(screen.kind)) focusModal();
+    if (['models', 'accounts', 'settings', 'login', 'timezones', 'languages', 'manual'].includes(screen.kind)) focusModal();
     if (screen.kind === 'home') scrollHome(delta);
     else if (screen.kind === 'logs') scrollLog(delta);
     else if (screen.kind === 'models') { screen.selected = Math.max(0, Math.min(screen.models.length - 1, screen.selected + delta)); requestRender(); }
     else if (screen.kind === 'accounts') { screen.selected = Math.max(0, Math.min(screen.items.length, screen.selected + delta)); requestRender(); }
     else if (screen.kind === 'timezones') { screen.selected = Math.max(0, Math.min(matchingTimezones(screen).length - 1, screen.selected + delta)); requestRender(); }
-    else if (screen.kind === 'settings' || screen.kind === 'login' || screen.kind === 'languages') { screen.selected = Math.max(0, Math.min(screen.kind === 'settings' ? fields.length + 2 : 1, screen.selected + delta)); requestRender(); }
+    else if (screen.kind === 'settings' || screen.kind === 'login' || screen.kind === 'languages' || screen.kind === 'manual') { screen.selected = Math.max(0, Math.min(screen.kind === 'settings' ? fields.length + 2 : 1, screen.selected + delta)); requestRender(); }
     else if (screen.kind === 'edit') scrollModal(delta);
     else if (screen.kind === 'wait') { screen.offset = Math.max(0, screen.offset + delta); requestRender(); }
   };
@@ -725,7 +748,7 @@ export async function runTui(root: Store, initialId = 'default'): Promise<void> 
     const context = { id: accountId, store, auth, api };
     if (screen.kind === 'home') {
       const home: Screen = screen;
-      if (['i', 'c', 'r', 'l', 's', 'm'].includes(key.name ?? '')) accounts.requireManaged();
+      if (['i', 'c', 'r', 'l', 's', 'm', 'o'].includes(key.name ?? '')) accounts.requireManaged();
       switch (key.name) {
         case 'up': scrollHome(-1); break;
         case 'down': scrollHome(1); break;
@@ -740,6 +763,21 @@ export async function runTui(root: Store, initialId = 'default'): Promise<void> 
           await ensureWorker(root, signal); signal.throwIfAborted(); await actions.check(context.store);
           return { message: '已请求只读查询。', tone: 'wait', log: false };
         }); break;
+        case 'o': {
+          // Capture the exact snapshot the user confirms. The action re-checks
+          // it; the panel never starts a worker or sends a request itself.
+          const snapshot = context.store.read(), credential = context.auth.load();
+          if (accounts.read().stop) { report('当前账号后台未运行，无法手动开窗', 'warning'); break; }
+          const workerId = actions.manualOpeningWorker(context.store, snapshot);
+          if (!credential || credential.needsLogin) { report('请先完成登录', 'warning'); break; }
+          if (!snapshot.settings.model) { report('请先选择模型', 'warning'); break; }
+          if (snapshot.hold) { report('已有开窗待确认，无法手动开窗', 'warning'); break; }
+          screen = {
+            kind: 'manual', selected: 0, email: credential.email, model: snapshot.settings.model,
+            intent: { generation: snapshot.generation, configKey: snapshot.configKey, workerId, accountId: credential.accountId },
+          };
+          clearNotice(); break;
+        }
         case 'r': {
           const snapshot = context.store.read();
           startJob('启用当前账号', home, async signal => {
@@ -769,7 +807,7 @@ export async function runTui(root: Store, initialId = 'default'): Promise<void> 
     }
     const selected = screen;
     focusModal();
-    const count = selected.kind === 'login' || selected.kind === 'languages' ? 2 : selected.kind === 'settings' ? fields.length + 3 : selected.kind === 'accounts' ? selected.items.length + 1 : selected.models.length;
+    const count = selected.kind === 'login' || selected.kind === 'languages' || selected.kind === 'manual' ? 2 : selected.kind === 'settings' ? fields.length + 3 : selected.kind === 'accounts' ? selected.items.length + 1 : selected.models.length;
     const page = selected.kind === 'models' ? modelCapacity : selected.kind === 'accounts' ? accountCapacity : menuCapacity;
     if (key.name === 'up' && selected.kind === 'settings' && selected.selected === 0) selected.selected = count - 1;
     else if (key.name === 'up' || key.name === 'pageup') selected.selected = Math.max(0, selected.selected - (key.name === 'pageup' ? page : 1));
@@ -802,6 +840,16 @@ export async function runTui(root: Store, initialId = 'default'): Promise<void> 
         startJob('界面语言', selected, async signal => {
           signal.throwIfAborted(); await preferences.save(value); logCacheKey = ''; formatterZone = '';
           return { screen: selected.parent, message: tr('语言已保存。') };
+        });
+      } else if (selected.kind === 'manual') {
+        const request = selected;
+        if (request.selected === 0) { screen = { kind: 'home' }; clearNotice(); }
+        else startJob('手动开窗', request, async signal => {
+          // Global availability can change while the dialog is open; confirm it
+          // again before queueing the request.
+          if (accounts.read().stop) throw new Error('当前账号后台未运行，无法手动开窗');
+          await actions.requestManualOpening(context.store, context.auth, request.intent, signal);
+          return { screen: { kind: 'home' }, message: '已请求手动开窗，等待后台执行并确认结果。', tone: 'wait', log: false };
         });
       } else if (selected.selected === fields.length) {
         selected.syncSettings = !selected.syncSettings;

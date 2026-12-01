@@ -55,14 +55,15 @@ export function resetCheck(settings: Settings, usage: Usage, at: number, name: W
   return candidate !== null && allows(settings, candidate) ? candidate : null;
 }
 export type Decision = { kind: 'wait'; reason: string } | { kind: 'schedule'; at: number } | { kind: 'send'; targets: WindowName[] };
-export function decide(settings: Settings, usage: Usage, at: number, names: readonly WindowName[] = windowNames): Decision {
+export function decide(settings: Settings, usage: Usage, at: number, names: readonly WindowName[] = windowNames, manual = false): Decision {
   const wait = (reason: string): Decision => ({ kind: 'wait', reason });
   const problem = observationProblem(usage, at);
   if (problem) return wait(problem);
   const { primary, weekly } = usage;
-  const targets = names.filter(name => idle(usage[name], name === 'primary' ? at : usage.fetchedAt, name));
+  const targets = names.filter(name => (!manual || usage[name].used === 0) && idle(usage[name], name === 'primary' ? at : usage.fetchedAt, name));
   const restricted = !usage.allowed || usage.limited || primary.used >= 100;
-  if (targets.length && weekly.used < 100 && !restricted && allows(settings, at)) return { kind: 'send', targets };
+  if (targets.length && weekly.used < 100 && !restricted && (manual || allows(settings, at))) return { kind: 'send', targets };
+  if (manual) return wait(weekly.used >= 100 ? '周额度已用完' : restricted ? '账号额度受限' : '未发现明确未开的窗口');
   const candidates = names.map(name => resetCandidate(settings, usage, at, name)).filter(at => at !== null);
   const next = Math.min(...candidates.filter(candidate => allows(settings, candidate)));
   if (Number.isFinite(next)) return { kind: 'schedule', at: next };

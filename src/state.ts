@@ -30,9 +30,20 @@ export interface Usage {
 export const windowNames = ['primary', 'weekly'] as const;
 export type WindowName = typeof windowNames[number];
 export type ResetChecks = Record<WindowName, number | null>;
+export interface ManualOpeningIntent {
+  generation: number;
+  configKey: string;
+  workerId: string;
+  accountId: string;
+}
+export interface ManualOpeningRequest extends ManualOpeningIntent {
+  id: string;
+  expiresAt: number;
+}
 export interface OpeningTask {
   attempts: 1 | 2;
   confirmAt: number | null;
+  manual?: true;
   // Targets that still need confirmation. Older tasks only targeted five hours.
   targets?: WindowName[];
   generation: number;
@@ -54,6 +65,8 @@ export interface State {
   hold: OpeningHold | null;
   status: {
     heartbeat: number;
+    workerId?: string;
+    manualOpen?: ManualOpeningRequest;
     nextPoll: number | null;
     nextRefresh: number | null;
     nextWeeklyRefresh?: number;
@@ -128,7 +141,7 @@ function validateRuntime(value: unknown): RuntimeState {
     // Old pending outcomes have no task and must never acquire a retry budget.
     if (h.task !== undefined) {
       const task = object(h.task);
-      if (task.attempts !== 1 && task.attempts !== 2) throw new Error('开窗次数无效');
+      if ((task.attempts !== 1 && task.attempts !== 2) || (task.manual !== undefined && (task.manual !== true || task.attempts !== 2))) throw new Error('开窗次数无效');
       if (task.confirmAt !== null) integer(task.confirmAt, 1);
       if (task.targets !== undefined && (!Array.isArray(task.targets) || !task.targets.length ||
           task.targets.some(name => name !== 'primary' && name !== 'weekly') || new Set(task.targets).size !== task.targets.length)) {
@@ -139,6 +152,12 @@ function validateRuntime(value: unknown): RuntimeState {
   }
   const status = object(s.status);
   integer(status.heartbeat);
+  if (status.workerId !== undefined) text(status.workerId);
+  if (status.manualOpen !== undefined) {
+    const request = object(status.manualOpen);
+    for (const key of ['id', 'workerId', 'configKey', 'accountId']) text(request[key]);
+    integer(request.generation); integer(request.expiresAt, 1);
+  }
   for (const key of ['nextPoll', 'nextRefresh']) if (status[key] !== null) integer(status[key], 1);
   if (status.nextWeeklyRefresh !== undefined) integer(status.nextWeeklyRefresh, 1);
   if (status.usage !== null) validateUsage(status.usage);
@@ -171,6 +190,7 @@ export function event(state: Pick<RuntimeState, 'status'>, message: string): voi
 export function pause(state: State): void {
   state.enabled = false;
   state.generation++;
+  delete state.status.manualOpen;
   setResetChecks(state.status);
   if (state.hold?.task) state.hold.task.confirmAt = null;
 }
@@ -207,10 +227,11 @@ function owner(path: string): Owner {
   const data = object(JSON.parse(readFileSync(path, 'utf8')));
   return { pid: integer(data.pid, 1), token: text(data.token) };
 }
-export function liveOwner(path: string): number | null {
-  try { const pid = owner(path).pid; return isAlive(pid) ? pid : null; }
+function liveLockOwner(path: string): Owner | null {
+  try { const record = owner(path); return isAlive(record.pid) ? record : null; }
   catch (e) { if ((e as NodeJS.ErrnoException).code === 'ENOENT') return null; throw e; }
 }
+export function liveOwner(path: string): number | null { return liveLockOwner(path)?.pid ?? null; }
 // Publish a complete owner record with an exclusive hard link: no empty lock
 // can be mistaken for a dead process. A separate reaper serializes crash recovery.
 export function tryLock(path: string): (() => void) | null {
@@ -364,5 +385,6 @@ export class Store {
       else atomicJson(this.path, runtime);
     } finally { release(); }
   }
-  running(): boolean { return liveOwner(join(this.home, 'worker.lock')) !== null; }
+  workerIdentity(): string | null { return liveLockOwner(join(this.home, 'worker.lock'))?.token ?? null; }
+  running(): boolean { return this.workerIdentity() !== null; }
 }

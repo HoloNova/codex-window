@@ -68,6 +68,8 @@ async function main(): Promise<void> {
         const { configKey: _configKey, ...state } = store.read(), running = store.running();
         state.status.nextRefresh = running && state.enabled && !state.stop && !state.hold && state.settings.model ? nextResetCheck(state.status) : null;
         delete state.status.nextWeeklyRefresh;
+        delete state.status.workerId;
+        delete state.status.manualOpen;
         if (!running || !state.status.usage || now() - state.status.usage.fetchedAt > state.settings.pollMinutes * 60 + 120) state.status.stale = true;
         console.log(JSON.stringify({ account: id, syncSettings: accounts.read().syncSettings, poolRunning: accounts.poolRunning(), running, ...state }, null, 2)); break;
       }

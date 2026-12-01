@@ -6,7 +6,7 @@ import { applicationCommand } from './runtime.js';
 import { ApplicationSession, applicationControl, hasRegisteredWorker, prepareApplication } from './application.js';
 import { translate } from './i18n.js';
 import { event, lock, nextResetCheck, now, resetChecks, setResetChecks, tryLock, windowNames } from './state.js';
-import type { OpeningHold, ResetChecks, State, Store, Usage, WindowName } from './state.js';
+import type { ManualOpeningRequest, OpeningHold, ResetChecks, State, Store, Usage, WindowName } from './state.js';
 import { active, decide, nextPoll, resetCheck } from './schedule.js';
 import { Auth } from './auth.js';
 import { Api } from './api.js';
@@ -23,6 +23,8 @@ export function schedulingKey(state: State): string {
 export const errorMessage = (error: unknown): string => translate(error instanceof Error ? error.message : '操作失败');
 const sameHold = (a: OpeningHold | null, b: OpeningHold | null): boolean => JSON.stringify(a) === JSON.stringify(b);
 const confirmationAt = (s: State): number => s.hold?.task?.confirmAt ?? Infinity;
+const manualCancellation = (request: ManualOpeningRequest): string =>
+  request.expiresAt <= now() ? '手动开窗请求已过期，未发送' : '手动开窗已取消，未发送';
 const openingAt = (s: State): number => s.hold || !s.settings.model ? Infinity : nextResetCheck(s.status) ?? Infinity;
 function reconcileChecks(before: State, usage: Usage, at: number, queryStarted: number, readOnly: boolean): ResetChecks {
   const checks = resetChecks(before.status);
@@ -35,27 +37,33 @@ function reconcileChecks(before: State, usage: Usage, at: number, queryStarted: 
   return checks;
 }
 export class Worker {
+  private workerId: string | null = null;
   private stopping = false;
   private readAbort = new AbortController();
   private wakeup: Wakeup | undefined;
   constructor(readonly store: Store, readonly api = new Api(new Auth(store)), readonly allowed: () => boolean = () => true, readonly controlHome = store.home) {}
   shutdown(): void { this.stopping = true; this.readAbort.abort(); this.wakeup?.notify(); }
   private mayRead(): boolean { return !this.stopping && this.allowed() && !this.store.read().stop; }
-  private async send(before: State, usage: Usage, targets: WindowName[], retryTargets?: WindowName[]): Promise<void> {
-    const retry = retryTargets !== undefined;
+  private manualAllowed(state: State, request: ManualOpeningRequest): boolean {
+    return state.status.workerId === this.workerId && request.workerId === this.workerId && request.expiresAt > now() &&
+      state.generation === request.generation && state.configKey === request.configKey && !!state.settings.model;
+  }
+  private async send(before: State, usage: Usage, targets: WindowName[], options: { retryTargets?: WindowName[]; manual?: ManualOpeningRequest } = {}): Promise<void> {
+    const { retryTargets, manual } = options, retry = retryTargets !== undefined;
     const eligible = (state: State): boolean => {
-      const decision = decide(state.settings, usage, now(), targets);
+      const decision = decide(state.settings, usage, now(), targets, !!manual);
       return decision.kind === 'send' && decision.targets.length === targets.length;
     };
     const credential = this.api.auth.load();
     if (!credential || credential.needsLogin || credential.expiresAt <= now()) throw new Error('凭证已失效，请重新查询');
     let reserved: OpeningHold | null = null;
     await this.store.update(s => {
-      if (this.stopping || !this.allowed() || !s.enabled || s.stop || !sameHold(s.hold, before.hold) ||
+      if (this.stopping || !this.allowed() || (!s.enabled && !manual) || s.stop || !sameHold(s.hold, before.hold) ||
           s.generation !== before.generation || s.configKey !== before.configKey) return;
-      if (retry && (s.hold?.task?.attempts !== 1 || s.hold.task.confirmAt === null ||
+      if (manual && (s.status.manualOpen?.id !== manual.id || !this.manualAllowed(s, manual) || credential.accountId !== manual.accountId)) return;
+      if (retry && (s.hold?.task?.manual || s.hold?.task?.attempts !== 1 || s.hold.task.confirmAt === null ||
           s.hold.task.confirmAt > now() || s.hold.task.generation !== s.generation || s.hold.task.configKey !== schedulingKey(s))) return;
-      if (!retry && s.hold) return;
+      if (!retry && (s.hold || (!manual && s.status.manualOpen))) return;
       if (!eligible(s)) {
         // A crossed time limit cancels the retry, not observations already made
         // for this unchanged task. Do not leave an overdue retry behind.
@@ -68,18 +76,25 @@ export class Worker {
       // Reserve the entire send slot before POST. A crash cannot reset the
       // budget or reuse an overdue confirmation deadline during an in-flight send.
       s.hold = { at: before.hold?.at ?? now(), model: s.settings.model, task: {
-        attempts: retry ? 2 : 1, confirmAt: null, targets: retryTargets ?? targets,
-        generation: s.generation, configKey: schedulingKey(s),
+        // A manual command consumes the full budget so even an older worker
+        // that does not understand `manual` cannot resend it.
+        attempts: retry || manual ? 2 : 1, confirmAt: null, targets: retryTargets ?? targets,
+        ...(manual ? { manual: true } : {}), generation: s.generation, configKey: schedulingKey(s),
       } };
+      if (manual) delete s.status.manualOpen;
       reserved = s.hold;
       s.status.busy = '执行开窗指令';
-      event(s, retry ? '尚未开窗，补发一次' : '执行开窗指令');
+      event(s, manual ? '执行手动开窗指令' : retry ? '尚未开窗，补发一次' : '执行开窗指令');
     });
     const gate = this.store.read();
-    if (!reserved || this.stopping || !this.allowed() || !gate.enabled || gate.stop ||
-        !sameHold(gate.hold, reserved) || gate.generation !== before.generation ||
-        gate.configKey !== before.configKey || !eligible(gate)) {
-      await this.store.updateRuntime(s => { event(s, '条件已变化，本次不开窗'); }); return;
+    if (!reserved || this.stopping || !this.allowed() || (!gate.enabled && !manual) || gate.stop ||
+        !sameHold(gate.hold, reserved) || gate.generation !== before.generation || gate.configKey !== before.configKey ||
+        (manual && !this.manualAllowed(gate, manual)) || !eligible(gate)) {
+      await this.store.updateRuntime(s => {
+        // Neither the API nor its POST was entered at this point.
+        if (manual && reserved && sameHold(s.hold, reserved)) s.hold = null;
+        event(s, manual ? manualCancellation(manual) : '条件已变化，本次不开窗');
+      }); return;
     }
     let failure = '';
     try { await this.api.sendHello(credential, before.settings.model); }
@@ -87,7 +102,7 @@ export class Worker {
     const finished = now();
     await this.store.update(s => {
       if (!sameHold(s.hold, reserved)) return;
-      if (!this.stopping && this.allowed() && s.enabled && !s.stop &&
+      if (!this.stopping && this.allowed() && (s.enabled || manual) && !s.stop &&
           s.generation === before.generation && schedulingKey(s) === schedulingKey(before)) {
         s.hold!.task!.confirmAt = finished + 30;
         event(s, failure ? `${failure}；30 秒后确认` : '开窗指令已完成，30 秒后确认');
@@ -100,6 +115,7 @@ export class Worker {
     if (before.stop) return;
     this.readAbort = new AbortController();
     const settings = before.settings, cycleStarted = now(), previous = resetChecks(before.status);
+    const manual = checkOnly ? undefined : before.status.manualOpen;
     let release: (() => void) | null = null, queryStarted = 0, queried = false;
     const planned = (): boolean => !checkOnly && before.enabled && openingAt(before) <= (queryStarted || cycleStarted);
     const recordControlChange = (s: State): void => {
@@ -117,12 +133,32 @@ export class Worker {
       if (s.hold?.task && (s.hold.task.generation !== s.generation || s.hold.task.configKey !== schedulingKey(s))) s.hold.task.confirmAt = null;
       event(s, retained ? '配置已变动，保留开窗计划' : '状态已变更，本次不开窗');
     };
-    await this.store.update(s => { s.status.stale = true; s.status.busy = '查询额度'; });
+    const markQuery = () => this.store.update(s => { s.status.stale = true; s.status.busy = '查询额度'; });
+    if (!manual) await markQuery();
     try {
       release = await lock(join(this.store.home, 'account.lock'), 120_000, this.readAbort.signal);
+      const mayQuery = (): boolean => {
+        if (!manual) return this.mayRead();
+        if (this.stopping || !this.allowed()) return false;
+        const s = this.store.read(), credential = this.api.auth.load();
+        return !s.stop && s.status.manualOpen?.id === manual.id && !s.hold && this.manualAllowed(s, manual) &&
+          !!credential && !credential.needsLogin && credential.accountId === manual.accountId;
+      };
+      if (manual) {
+        if (!mayQuery()) {
+          await this.store.updateRuntime(s => { event(s, manualCancellation(manual)); }); return;
+        }
+        await markQuery();
+      }
       queryStarted = now();
       let usage: Usage;
-      try { usage = await this.api.usage(this.readAbort.signal, () => this.mayRead()); }
+      try {
+        usage = await this.api.usage(this.readAbort.signal, () => {
+          const allowed = mayQuery();
+          if (!allowed && manual) throw new Error(manualCancellation(manual));
+          return allowed;
+        });
+      }
       finally {
         queried = true;
         const completed = now();
@@ -138,12 +174,25 @@ export class Worker {
         s.status.usage = usage; s.status.stale = false;
         // A confirmation also samples the other window. Its reset can enter
         // the poll horizon here for the first time, before the next regular read.
-        if (!checkOnly && s.enabled && !s.stop && s.settings.model && s.hold && sameHold(s.hold, before.hold) &&
+        if (!checkOnly && !manual && s.enabled && !s.stop && s.settings.model && s.hold && sameHold(s.hold, before.hold) &&
             s.generation === before.generation && s.configKey === before.configKey) {
           setResetChecks(s.status, reconcileChecks(s, usage, now(), queryStarted, false));
         }
       });
       const current = this.store.read();
+      if (manual) {
+        if (!mayQuery()) {
+          await this.store.updateRuntime(s => { event(s, manualCancellation(manual)); }); return;
+        }
+        const decision = decide(settings, usage, now(), windowNames, true);
+        if (decision.kind === 'send') {
+          const checks = resetChecks(current.status);
+          const targets = decision.targets.filter(name => (checks[name] ?? -Infinity) <= queryStarted);
+          if (targets.length) await this.send(before, usage, targets, { manual });
+          else await this.store.updateRuntime(s => { event(s, '未执行手动开窗：等待重置后复查'); });
+        } else if (decision.kind === 'wait') await this.store.updateRuntime(s => { event(s, `未执行手动开窗：${decision.reason}`); });
+        return;
+      }
       if (current.generation !== before.generation || current.configKey !== before.configKey) {
         await this.store.update(recordControlChange); return;
       }
@@ -183,22 +232,23 @@ export class Worker {
           event(s, nextResetCheck(s.status) !== null ? '只读查询完成，保留开窗计划' : hadPlan ? '只读查询完成，开窗计划已取消' : '只读查询完成');
         }); return;
       }
-      if (!current.enabled || current.stop || this.stopping || !this.allowed()) {
+      if ((!current.enabled && !hold?.task?.manual) || current.stop || this.stopping || !this.allowed()) {
         await this.store.update(s => { event(s, '查询完成，自动开窗已暂停'); }); return;
       }
       if (hold && pending.length) {
         const task = hold.task;
         if (eligible && task?.confirmAt != null && queryStarted >= task.confirmAt) {
-          const decision = decide(settings, usage, now(), pending);
-          if (task.attempts === 1 && task.generation === current.generation && task.configKey === schedulingKey(current) &&
+          const decision = decide(settings, usage, now(), pending, !!task.manual);
+          if (!task.manual && task.attempts === 1 && task.generation === current.generation && task.configKey === schedulingKey(current) &&
               hold.model === settings.model && decision.kind === 'send') {
-            await this.send(before, usage, decision.targets, pending); return;
+            await this.send(before, usage, decision.targets, { retryTargets: pending }); return;
           }
           await this.store.update(s => {
             if (sameHold(s.hold, hold)) {
               savePartialConfirmation(s);
               s.hold!.task!.confirmAt = null;
-              event(s, decision.kind === 'wait' ? `开窗未确认，已停止补发：${decision.reason}` : '开窗未确认，已停止补发');
+              if (task.manual) event(s, decision.kind === 'wait' ? `手动开窗未确认，不自动重试：${decision.reason}` : '手动开窗未确认，不自动重试');
+              else event(s, decision.kind === 'wait' ? `开窗未确认，已停止补发：${decision.reason}` : '开窗未确认，已停止补发');
             }
           });
         } else await this.store.update(s => {
@@ -215,8 +265,13 @@ export class Worker {
       let send = false;
       await this.store.update(s => {
         if (!s.enabled || s.stop || s.hold || s.generation !== before.generation || s.configKey !== before.configKey) return recordControlChange(s);
+        if (decision.kind === 'send' && s.status.manualOpen) {
+          // Give the one-shot priority without dropping automatic reset checks
+          // the fresh observation found for the other window.
+          for (const name of decision.targets) checks[name] ??= previous[name];
+        } else if (decision.kind === 'send') send = true;
         setResetChecks(s.status, checks);
-        if (decision.kind === 'send') { send = true; return; }
+        if (send) return;
         const added = Math.min(...windowNames.map(name => checks[name] !== previous[name] ? checks[name] ?? Infinity : Infinity));
         if (Number.isFinite(added)) {
           const time = new Intl.DateTimeFormat('en-GB', { timeZone: settings.timezone, dateStyle: 'short', timeStyle: 'medium', hourCycle: 'h23' }).format(added * 1000);
@@ -233,7 +288,7 @@ export class Worker {
       const cancelled = this.stopping && this.readAbort.signal.aborted;
       await this.store.updateRuntime(s => {
         s.status.stale = true;
-        if (!checkOnly && !before.hold && s.generation === before.generation) {
+        if (!checkOnly && !manual && !before.hold && s.generation === before.generation) {
           const checks = resetChecks(s.status);
           for (const name of windowNames) {
             const deadline = checks[name];
@@ -243,7 +298,7 @@ export class Worker {
         }
         if (!checkOnly && sameHold(s.hold, before.hold) && s.hold?.task?.confirmAt != null && queryStarted >= s.hold.task.confirmAt) s.hold.task.confirmAt = null;
         const message = errorMessage(e);
-        const marked = /失败|错误|超时|无效|失效|拒绝|不支持|取消|fail|error|timeout|invalid|expired|denied|unsupported/i.test(message);
+        const marked = /失败|错误|超时|无效|失效|拒绝|不支持|取消|过期|fail|error|timeout|invalid|expired|cancel|denied|unsupported/i.test(message);
         event(s, cancelled ? '额度查询已取消' : marked ? message : `失败：${message}`);
       });
     } finally {
@@ -251,7 +306,8 @@ export class Worker {
       await this.store.updateRuntime(s => {
         s.status.busy = ''; s.status.heartbeat = now();
         s.checked = Math.max(s.checked, before.check);
-        if (!queried) s.status.nextPoll = nextPoll(settings, now());
+        if (manual && s.status.manualOpen?.id === manual.id) delete s.status.manualOpen;
+        if (!queried && !manual) s.status.nextPoll = nextPoll(settings, now());
       });
     }
   }
@@ -273,7 +329,9 @@ export class Worker {
     if (this.controlHome !== this.store.home) wakeup.watch(this.controlHome, ['accounts.json', 'auth.json'], controlChanged);
     if (options.signals !== false) { process.on('SIGTERM', requestStop); process.on('SIGINT', requestStop); }
     try {
-      if (!this.allowed()) throw new Error('账号当前不能运行');
+      const workerId = this.store.workerIdentity();
+      if (!this.allowed() || workerId === null) throw new Error('账号当前不能运行');
+      this.workerId = workerId;
       await this.store.updateRuntime(s => {
         if (this.stopping || !this.allowed()) throw new Error('账号启动已取消或停止');
         if (options.resetStop && s.stop) {
@@ -282,6 +340,7 @@ export class Worker {
         }
         // Startup queries immediately but must honor a persisted reset grace period.
         s.status.heartbeat = now(); s.status.nextPoll = now();
+        s.status.workerId = workerId; delete s.status.manualOpen;
         s.status.busy = ''; s.status.stale = true; event(s, '后台已启动');
       });
       let published = now(), settingsKey: string | null = null, lastError = '';
@@ -297,13 +356,13 @@ export class Worker {
           }
           settingsKey = key;
           const task = s.hold?.task;
-          if (task?.confirmAt != null && (!s.enabled || task.generation !== s.generation || task.configKey !== schedulingKey(s) || s.hold!.model !== s.settings.model)) {
+          if (task?.confirmAt != null && ((!s.enabled && !task.manual) || task.generation !== s.generation || task.configKey !== schedulingKey(s) || s.hold!.model !== s.settings.model)) {
             await this.store.updateRuntime(current => { if (sameHold(current.hold, s.hold)) current.hold!.task!.confirmAt = null; });
             continue;
           }
           const checkOnly = s.check !== s.checked;
-          const opening = s.enabled ? openingAt(s) : Infinity, confirmation = s.enabled ? confirmationAt(s) : Infinity;
-          if (checkOnly || Math.min(s.status.nextPoll ?? 0, opening, confirmation) <= now()) {
+          const opening = s.enabled ? openingAt(s) : Infinity, confirmation = s.enabled || task?.manual ? confirmationAt(s) : Infinity;
+          if (checkOnly || s.status.manualOpen || Math.min(s.status.nextPoll ?? 0, opening, confirmation) <= now()) {
             await this.cycle(checkOnly); continue;
           }
           if (now() - published >= 30) { await this.store.updateRuntime(current => { current.status.heartbeat = now(); }); published = now(); }
@@ -321,8 +380,12 @@ export class Worker {
       }
     } finally {
       wakeup.close(); this.wakeup = undefined; process.off('SIGTERM', requestStop); process.off('SIGINT', requestStop);
-      try { await this.store.updateRuntime(s => { s.status.busy = ''; s.status.heartbeat = 0; s.status.stale = true; event(s, '后台已停止'); }); }
-      finally { release(); }
+      try {
+        await this.store.updateRuntime(s => {
+          delete s.status.workerId; delete s.status.manualOpen;
+          s.status.busy = ''; s.status.heartbeat = 0; s.status.stale = true; event(s, '后台已停止');
+        });
+      } finally { release(); }
     }
   }
 }

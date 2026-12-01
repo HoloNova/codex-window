@@ -38,6 +38,8 @@ Click a menu item to select it, then press Enter to edit or confirm. In settings
 
 Reopening the panel shows cached usage and the last successful check time; it does not add a query or reset a healthy backend's schedule. **Next action** shows the backend's scheduled check, opening or confirmation. **C** only queries: it does not send or create a task, and it does not cancel an independent reset/confirmation task just because its deadline passes during the query. A confirmed newer active window cancels the obsolete reset plan. **D** shows concise query results, plan changes and opening outcomes, with text labels and category colours in the detailed log only.
 
+Press **O** on the home screen to request an opening for the current account. The confirmation shows the account and model and defaults to **Cancel**; use ↑↓ to choose **Open window**, then press Enter. The backend checks fresh usage and sends only if a window is clearly unopened and quota permits. This works even when automatic opening is paused or outside its hours, without changing settings or starting a stopped backend. It sends at most once and checks the result after 30 seconds; **C** remains read-only.
+
 When the panel starts, it makes one read-only request to the public GitHub Releases API. If a newer release exists, the title changes to **Codex Window Autorefresh · New version [Press U for releases]**. Press **U** on the home or log screen to open the Releases page in your browser. This only opens the page: it does not download, replace or run anything, and a failed check stays silent.
 
 ## Background operation
@@ -52,7 +54,7 @@ On Linux, closing the panel also leaves the backend running. Use `./codex-window
 - The five-hour and seven-day windows are checked independently. If either resets within the next interval, the backend checks again **30 seconds after that reset**, then decides whether to send.
 - A valid countdown within **±10 seconds** of five hours is treated as unopened. For the weekly window, it must be within **±10 seconds** of seven days **and** show 0% used. A weekly window can open while the five-hour window is still running with quota left. If both are eligible, they share one request. Pausing, operating hours, model and quota limits still apply. A newly started user request can fall inside the tolerance; an occasional overlapping short request is accepted.
 - An opening command sends one short `hello` using your selected model, with no tools and `store: false`. Each attempt is reserved durably before sending. Command completion alone is not success: **30 seconds after it finishes**, a new usage query checks the window.
-- Confirmation checks the window or windows the request was meant to open; a five-hour countdown already running does not confirm a weekly opening. A valid active countdown confirms opening, as does positive weekly usage with a valid countdown. If confirmation still clearly shows an intended window unopened, the app **retries once**, then waits another 30 seconds and checks again. **Each opening task sends at most twice**, including across restarts. Expired, inconsistent or failed observations do not prove success or authorize a retry.
+- Confirmation checks the window or windows the request was meant to open; a five-hour countdown already running does not confirm a weekly opening. A valid active countdown confirms opening, as does positive weekly usage with a valid countdown. For an automatic opening, if confirmation still clearly shows an intended window unopened, the app **retries once**, then waits another 30 seconds and checks again. **An automatic task sends at most twice**, including across restarts; **O** never retries. Expired, inconsistent or failed observations do not prove success or authorize a retry.
 - If confirmation remains uncertain, regular read-only checks continue without resetting the retry budget. Old pending outcomes from earlier builds never gain automatic retries. Pausing or changing control/configuration revokes the old task's retry permission. Review the account before pressing **R** to explicitly clear a pending outcome and allow a new attempt.
 
 **Esc** returns to the previous view but cannot recall requests already sent. Credential saves already in progress finish safely. Operational logs show concise actions and outcomes rather than these implementation details.
@@ -64,6 +66,7 @@ On Linux, closing the panel also leaves the backend running. Use `./codex-window
 | A | Add / switch accounts |
 | L / M / S | Sign in / select model / settings |
 | C | Check usage without sending |
+| O | Confirm a one-time opening for the current account |
 | R | Enable the current account |
 | I / F2 | Pause the current account |
 | D | View logs |
